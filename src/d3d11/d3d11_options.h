@@ -104,6 +104,13 @@ namespace dxvk {
     /// Apitrace mode: Maps all buffers in cached memory.
     /// Enabled automatically if dxgitrace.dll is attached.
     bool apitraceMode;
+
+    /// Disable screen-space composite / UI rejection heuristics in
+    /// D3D11Rtx submit path. Useful as a compatibility fallback.
+    bool rtxDisableScreenSpaceReject;
+
+    /// Log submit summary every frame instead of only when totals differ.
+    bool rtxLogSubmitSummaryAlways;
   };
   
 }

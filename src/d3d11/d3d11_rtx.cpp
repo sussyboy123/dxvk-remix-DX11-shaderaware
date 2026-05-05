@@ -212,6 +212,27 @@ namespace dxvk {
     m_submitRejectStats = {};
   }
 
+  uint64_t D3D11Rtx::computeShaderFingerprint(bool indexed) const {
+    const auto* vs = m_context->m_state.vs.shader.ptr();
+    const auto* ps = m_context->m_state.ps.shader.ptr();
+    const size_t vsHash = vs ? vs->GetCommonShader()->GetShader()->getHash() : 0;
+    const size_t psHash = ps ? ps->GetCommonShader()->GetShader()->getHash() : 0;
+    const uint64_t topology = uint64_t(m_context->m_state.ia.primitiveTopology) & 0xffffull;
+    const uint64_t flags = indexed ? 1ull : 0ull;
+    return (uint64_t(vsHash) << 1) ^ (uint64_t(psHash) << 17) ^ (topology << 48) ^ flags;
+  }
+
+  void D3D11Rtx::recordDrawOutcome(DrawOutcome outcome, uint64_t fingerprint, bool viewportFallback, bool textureBacked) {
+    auto& fp = m_shaderFingerprintStats[fingerprint];
+    fp.seen += 1;
+    fp.viewportFallback += viewportFallback ? 1u : 0u;
+    fp.textureBacked += textureBacked ? 1u : 0u;
+    if (outcome == DrawOutcome::Accepted)
+      fp.accepted += 1;
+    else
+      fp.rejected += 1;
+  }
+
   void D3D11Rtx::SubmitInstancedDraw(bool indexed, UINT count, UINT start, INT base,
                                       UINT instanceCount, UINT startInstance) {
     if (instanceCount <= 1) {
@@ -2525,12 +2546,17 @@ namespace dxvk {
     }
 
     ++m_submitRejectStats.total;
+    const uint64_t shaderFingerprint = computeShaderFingerprint(indexed);
+    auto reject = [&](DrawOutcome outcome) {
+      recordDrawOutcome(outcome, shaderFingerprint, false, false);
+      return;
+    };
 
     // Throttle: don't exceed the worker ring buffer capacity.
     // Beyond this point new futures would overwrite in-flight ones → corrupt hashes.
     if (m_drawCallID >= kMaxConcurrentDraws) {
       ++m_submitRejectStats.queueOverflow;
-      return;
+      return reject(DrawOutcome::QueueOverflow);
     }
 
     // --- Cheap pre-filters: discard draws that cannot contribute to raytracing ---
@@ -2541,7 +2567,7 @@ namespace dxvk {
     if (d3dTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
         d3dTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
       ++m_submitRejectStats.nonTriangleTopology;
-      return;
+      return reject(DrawOutcome::NonTriangleTopology);
     }
 
     // Skip depth-only passes: no pixel shader means depth prepass or shadow map.
@@ -2549,19 +2575,19 @@ namespace dxvk {
     // and once for the color pass (PS != null) with the same vertices.
     if (m_context->m_state.ps.shader == nullptr) {
       ++m_submitRejectStats.noPixelShader;
-      return;
+      return reject(DrawOutcome::NoPixelShader);
     }
 
     // Skip draws with no color render target (shadow maps, depth-only, auxiliary passes).
     if (m_context->m_state.om.renderTargetViews[0].ptr() == nullptr) {
       ++m_submitRejectStats.noRenderTarget;
-      return;
+      return reject(DrawOutcome::NoRenderTarget);
     }
 
     // Skip trivially small draws (< 3 elements = 0 triangles).
     if (count < 3) {
       ++m_submitRejectStats.trivialDraw;
-      return;
+      return reject(DrawOutcome::TrivialDraw);
     }
 
     // Read actual depth/stencil state from the OM — don't hardcode.
@@ -2583,20 +2609,20 @@ namespace dxvk {
     // "depth off, write on" for sky or "depth on, write off" for decals.
     if (!zEnable && !zWriteEnable && count <= 6) {
       ++m_submitRejectStats.fullscreenPostFx;
-      return;
+      return reject(DrawOutcome::FullscreenPostFx);
     }
 
     D3D11InputLayout* layout = m_context->m_state.ia.inputLayout.ptr();
     if (!layout) {
       ++m_submitRejectStats.noInputLayout;
-      return;
+      return reject(DrawOutcome::NoInputLayout);
     }
 
     const auto& semantics = layout->GetRtxSemantics();
 
     if (semantics.empty()) {
       ++m_submitRejectStats.noSemantics;
-      return;
+      return reject(DrawOutcome::NoSemantics);
     }
 
     const D3D11RtxSemantic* posSem = selectBestSemantic(semantics, scorePositionSemantic);
@@ -2608,7 +2634,7 @@ namespace dxvk {
 
     if (!posSem) {
       ++m_submitRejectStats.noPositionSemantic;
-      return;
+      return reject(DrawOutcome::NoPositionSemantic);
     }
 
     // Skip 2D UI/HUD draws: if position is R32G32_SFLOAT it is in screen/clip space,
@@ -2621,7 +2647,7 @@ namespace dxvk {
     // ALSO have depth testing off — which is the unambiguous HUD / overlay case.
     if (posSem->format == VK_FORMAT_R32G32_SFLOAT && !zEnable) {
       ++m_submitRejectStats.position2D;
-      return;
+      return reject(DrawOutcome::Position2D);
     }
 
     auto makeVertexBuffer = [&](const D3D11RtxSemantic* sem) -> RasterBuffer {
@@ -2637,7 +2663,7 @@ namespace dxvk {
     RasterBuffer posBuffer = makeVertexBuffer(posSem);
     if (!posBuffer.defined()) {
       ++m_submitRejectStats.noPositionBuffer;
-      return;
+      return reject(DrawOutcome::NoPositionBuffer);
     }
 
     // Normal buffer: only submit if enabled and the interleaver can convert.
@@ -2678,7 +2704,7 @@ namespace dxvk {
       const auto& ib = m_context->m_state.ia.indexBuffer;
       if (ib.buffer == nullptr) {
         ++m_submitRejectStats.noIndexBuffer;
-        return;
+        return reject(DrawOutcome::NoIndexBuffer);
       }
       VkIndexType idxType = (ib.format == DXGI_FORMAT_R32_UINT)
                           ? VK_INDEX_TYPE_UINT32
@@ -2873,7 +2899,7 @@ namespace dxvk {
                                                      hashStart, hashCount);
     if (!geo.futureGeometryHashes.valid()) {
       ++m_submitRejectStats.geometryHashScheduleFailed;
-      return;
+      return reject(DrawOutcome::GeometryHashScheduleFailed);
     }
 
     Future<SkinningData> futureSkinningData;
@@ -3323,7 +3349,12 @@ namespace dxvk {
       && hasStableSceneCamera
       && (m_submitRejectStats.accepted > 0 || sceneManager.isPreviousFrameSceneAvailable());
 
-    if (allowViewportFallbackScreenSpaceReject && isLikelyScreenSpaceCompositePass()) {
+    const bool disableScreenSpaceReject =
+      m_context->m_parent->GetOptions()->rtxDisableScreenSpaceReject;
+
+    if (!disableScreenSpaceReject
+     && allowViewportFallbackScreenSpaceReject
+     && isLikelyScreenSpaceCompositePass()) {
       ++m_submitRejectStats.compositeSkip;
       static uint32_t sScreenSpaceCompositeSkipLogCount = 0;
       if (sScreenSpaceCompositeSkipLogCount < 8) {
@@ -3337,10 +3368,12 @@ namespace dxvk {
           zWriteEnable ? 1 : 0,
           ")"));
       }
-      return;
+      return reject(DrawOutcome::CompositeSkip);
     }
 
-    if (allowViewportFallbackScreenSpaceReject && isLikelyScreenSpaceUiPass()) {
+    if (!disableScreenSpaceReject
+     && allowViewportFallbackScreenSpaceReject
+     && isLikelyScreenSpaceUiPass()) {
       ++m_submitRejectStats.screenSpaceUiSkip;
       static uint32_t sScreenSpaceUiSkipLogCount = 0;
       if (sScreenSpaceUiSkipLogCount < 8) {
@@ -3354,7 +3387,7 @@ namespace dxvk {
           zWriteEnable ? 1 : 0,
           ")"));
       }
-      return;
+      return reject(DrawOutcome::ScreenSpaceUiSkip);
     }
 
     if (renderDocAttached && dcs.transformData.usedViewportFallbackProjection) {
@@ -3381,10 +3414,13 @@ namespace dxvk {
 
     if (!geo.texcoordBuffer.defined() && dcs.materialData.usesTexture()) {
       ++m_submitRejectStats.noTexcoordLayout;
-      return;
+      return reject(DrawOutcome::NoTexcoordLayout);
     }
 
     ++m_submitRejectStats.accepted;
+    recordDrawOutcome(DrawOutcome::Accepted, shaderFingerprint,
+      dcs.transformData.usedViewportFallbackProjection,
+      dcs.materialData.usesTexture());
 
     DrawParameters params;
     params.instanceCount = 1;
@@ -3447,7 +3483,10 @@ namespace dxvk {
       Logger::info(str::format("[D3D11Rtx] EndFrame: draws=", draws,
         " backbuffer=", backbuffer != nullptr ? 1 : 0));
     }
-    if (s_submitSummaryLogCount < 24 && m_submitRejectStats.total > draws) {
+    const bool logSubmitSummaryAlways =
+      m_context->m_parent->GetOptions()->rtxLogSubmitSummaryAlways;
+    if (s_submitSummaryLogCount < 24
+     && (m_submitRejectStats.total > draws || logSubmitSummaryAlways)) {
       ++s_submitSummaryLogCount;
       Logger::info(str::format(
         "[D3D11Rtx] Submit summary: total=", m_submitRejectStats.total,
@@ -3468,6 +3507,30 @@ namespace dxvk {
         " composite=", m_submitRejectStats.compositeSkip,
         " ui=", m_submitRejectStats.screenSpaceUiSkip,
         " hashFail=", m_submitRejectStats.geometryHashScheduleFailed));
+
+      std::array<std::pair<uint64_t, ShaderFingerprintStats>, 3> top = {};
+      for (const auto& [fp, stats] : m_shaderFingerprintStats) {
+        for (size_t i = 0; i < top.size(); ++i) {
+          if (stats.seen > top[i].second.seen) {
+            for (size_t j = top.size() - 1; j > i; --j)
+              top[j] = top[j - 1];
+            top[i] = { fp, stats };
+            break;
+          }
+        }
+      }
+
+      for (const auto& [fp, stats] : top) {
+        if (stats.seen == 0)
+          continue;
+        Logger::info(str::format(
+          "[D3D11Rtx] Fingerprint: key=", fp,
+          " seen=", stats.seen,
+          " accepted=", stats.accepted,
+          " rejected=", stats.rejected,
+          " vpFallback=", stats.viewportFallback,
+          " textured=", stats.textureBacked));
+      }
     }
 
     ResetCommandListState();

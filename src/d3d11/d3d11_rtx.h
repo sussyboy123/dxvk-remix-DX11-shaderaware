@@ -9,6 +9,7 @@
 #include "../dxvk/dxvk_buffer.h"
 #include "../util/util_matrix.h"
 #include "../util/util_threadpool.h"
+#include <unordered_map>
 
 namespace dxvk {
 
@@ -129,9 +130,41 @@ namespace dxvk {
       uint32_t geometryHashScheduleFailed = 0;
     };
 
+    enum class DrawOutcome : uint8_t {
+      Accepted = 0,
+      QueueOverflow,
+      NonTriangleTopology,
+      NoPixelShader,
+      NoRenderTarget,
+      TrivialDraw,
+      FullscreenPostFx,
+      NoInputLayout,
+      NoSemantics,
+      NoPositionSemantic,
+      NoTexcoordLayout,
+      Position2D,
+      NoPositionBuffer,
+      NoIndexBuffer,
+      CompositeSkip,
+      ScreenSpaceUiSkip,
+      GeometryHashScheduleFailed,
+    };
+
+    struct ShaderFingerprintStats {
+      uint32_t seen = 0;
+      uint32_t accepted = 0;
+      uint32_t rejected = 0;
+      uint32_t viewportFallback = 0;
+      uint32_t textureBacked = 0;
+    };
+
+    std::unordered_map<uint64_t, ShaderFingerprintStats> m_shaderFingerprintStats;
+
     SubmitRejectStats                    m_submitRejectStats;
     uint32_t                             m_drawsSinceFlush = 0;
     uint32_t                             m_resizeTransitionFramesRemaining = 0;
+    void recordDrawOutcome(DrawOutcome outcome, uint64_t fingerprint, bool viewportFallback, bool textureBacked);
+    uint64_t computeShaderFingerprint(bool indexed) const;
 
     Rc<DxvkSampler> getDefaultSampler() const;
     void SubmitDraw(bool indexed, UINT count, UINT start, INT base,
